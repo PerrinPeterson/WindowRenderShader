@@ -1,0 +1,851 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+#define MaxBounces 7
+#define MaxRays (MaxBounces * 10)
+
+// Create a RenderTexture with enableRandomWrite flag and set it
+// with cs.SetTexture
+RWTexture2D<float4> Result;
+Texture2D<float4> SourceScreen;
+Texture2D<float4> WindowMask;
+Texture2D<float4> ThroughWindow;
+float4x4 CameraToWorld;
+float FOVRadians;
+float AspectRatio;
+int Width;
+int Height;
+
+//Light
+float3 LightPosition;
+float3 LightColor;
+float LightRadius;
+float LightRadiance;
+float AmbientIntensity;
+
+//Objects... We'll stick to spheres for now because tris will take some more time to get working
+float3 CameraPosition;
+StructuredBuffer<float3> ObjectPositions;
+StructuredBuffer<float> ObjectRadii;
+StructuredBuffer<float3> ObjectColors;
+int ObjectCount;
+//Windows. We need to know what window we go through so that they can have the cloud textures and such.
+StructuredBuffer<float3> WindowPositions;
+StructuredBuffer<float3> WindowMins;
+StructuredBuffer<float3> WindowMaxs;
+StructuredBuffer<float3> WindowNormals;
+Texture2DArray<float4> CondensationLayers;
+int2 CondensationLayerResolution;
+int WindowCount;
+//Rain
+StructuredBuffer<float4> WaterDrops; //(x, y, z, r)
+int NumRainDrops;
+
+//float3 TestSpherePosition;
+//float TestSphereRadius;
+
+
+
+//Window
+float3 Tint;
+int BlurRadius;
+
+float Random(float2 uv)
+{
+    return frac(sin(dot(uv, float2(12.9898, 78.233))) * 43758.5453);
+}
+float2 Random2(float2 uv)
+{
+    return float2(
+        Random(uv),
+        Random(uv + float2(23.17, 91.53))
+    );
+}
+bool RayIntersectsCube(float3 rayOrigin, float3 rayDir, float3 cubeMin, float3 cubeMax, out float tEnter, out float tExit, out int code)
+{
+    tEnter = -1.#INF;
+    tExit = 1.#INF;
+    code = 0;
+    
+    cubeMin -= rayOrigin; //Act like the ray starts at the origin, so move the cube accordingly
+    cubeMax -= rayOrigin;
+    
+    if (abs(rayDir.x) > 0.00000001)
+    {
+        float tEnterX = (cubeMin.x / rayDir.x);
+        float tEnterY = (cubeMax.x / rayDir.x);
+        
+        float tMinX = min(tEnterX, tEnterY);
+        float tMaxX = max(tEnterX, tEnterY);
+        
+        tEnter = max(tEnter, tMinX);
+        tExit = min(tExit, tMaxX);
+    }
+    if (abs(rayDir.y) > 0.00000001)
+    {
+        float tEnterY = (cubeMin.y / rayDir.y);
+        float tExitY = (cubeMax.y / rayDir.y);
+        float tMinY = min(tEnterY, tExitY);
+        float tMaxY = max(tEnterY, tExitY);
+        
+        tEnter = max(tEnter, tMinY);
+        tExit = min(tExit, tMaxY);
+    }
+    if (abs(rayDir.z) > 0.00000001)
+    {
+        float tEnterZ = (cubeMin.z / rayDir.z);
+        float tExitZ = (cubeMax.z / rayDir.z);
+        float tMinZ = min(tEnterZ, tExitZ);
+        float tMaxZ = max(tEnterZ, tExitZ);
+        tEnter = max(tEnter, tMinZ);
+        tExit = min(tExit, tMaxZ);
+    }
+    if (tExit < 0)
+    {
+        code = 3;
+        return false; // Cube is behind the ray
+    }
+    if (tEnter > tExit)
+    {
+        code = 4;
+        return false; // No intersection
+    }
+    return true;
+    
+    
+}
+
+//Closest interact is the t value. Multiply it by the ray direction and add to the ray origin to get the intersection point.
+bool RayIntersectsSphere(float3 rayOrigin, float3 rayDir, float3 sphereCenter, float sphereRadius, out float closestIntersect)
+{
+
+    float3 oc = rayOrigin - sphereCenter;
+    float a = dot(rayDir, rayDir);
+    float b = 2.0 * dot(oc, rayDir);
+    float c = dot(oc, oc) - sphereRadius * sphereRadius;
+    float discriminant = b * b - 4 * a * c;
+    float t;
+    
+    if (discriminant < 0)
+    {
+        closestIntersect = -1;
+        return false; // No intersection
+    }
+    else
+    {
+        closestIntersect = (-b - sqrt(discriminant)) / (2.0 * a); // Get the closest intersection point
+        if (closestIntersect < 0)
+        {
+            closestIntersect = (-b + sqrt(discriminant)) / (2.0 * a); // If the closest point is behind the ray, check the other intersection point
+            if (closestIntersect < 0)
+            {
+                return false; // Both intersection points are behind the ray
+            }
+        }
+        return true; // Intersection occurs at distance t along the ray
+    }
+}
+
+void CalculateRefractedRayDirection(inout float3 rayDir, float3 normal, float mediumOne, float mediumTwo)
+{
+    float eta = mediumOne / mediumTwo; // Ratio of the indices of refraction
+    float cosI = dot(-rayDir, normal); //Angle of the incoming ray vs the surface normal of the object. (In this case a sphere, though for rain on a window I suppose it would be flat on one side?
+    float thetaI = acos(cosI); // Angle of the incoming ray vs the surface normal of the object
+    
+    float thetaT = asin(eta * sin(thetaI)); // Angle of the refracted ray vs the surface normal of the object, using Snell's law. This is the angle we want to calculate to get the direction of the refracted ray.
+    
+    float3 tangentDir = normalize(rayDir + cosI * normal); // Tangent direction for the refracted ray, which is perpendicular to the normal and in the plane of the incoming ray.
+    rayDir = tangentDir * sin(thetaT) - normal * cos(thetaT); // Calculate the refracted ray direction using the tangent direction and the angle of refraction.
+}
+
+void CalculateRayDirFromPixelCoords(out float3 rayDir, float2 pixelCoords)
+{
+    float2 uv = (pixelCoords + 0.5) / float2(Width, Height); // Center of the pixel in UV space
+    float2 ndc = uv * 2.0 - 1.0; // Convert to Normalized Device Coordinates (-1 to 1)
+    ndc.y *= 1.0; // Don't need to flip the y, but might have to later, who knows.
+    
+    float halfHeight = tan(FOVRadians * 0.5);
+    float halfWidth = AspectRatio * halfHeight;
+    
+    float3 rayView = normalize(float3(ndc.x * halfWidth, ndc.y * halfHeight, -1.0));
+    
+    rayDir = normalize(mul((float3x3) CameraToWorld, rayView));
+}
+
+float3 CalculateDiffuseLightLevel(float3 hit, float3 normal)
+{
+    float3 lightDir = normalize(LightPosition - hit); // Direction from the point to the light source
+    float NdotL = saturate(dot(normal, lightDir)); // Lambertian reflectance
+    float lightLevel = AmbientIntensity + NdotL; // Total light level at the point
+    
+    float3 diffuse = lightLevel * LightColor; // Diffuse lighting contribution
+    return diffuse;
+}
+
+struct Ray
+{
+    float3 origin;
+    float strength; // How much the ray contributes to the final color, which can be used for effects like light attenuation through clouds or water.
+    float3 direction;
+    float currentMedium; // The current medium the ray is in, which can be used for refraction calculations when transitioning between different media like air, water, and glass. Also useful for telling if the ray is exiting or entering a medium.
+    int depth; // How many times the ray has been reflected or refracted, which can be used to limit the number of bounces for performance reasons.
+    int overwrite; //Can this ray be overwritten. 
+    
+    int raindropDepth; //A way to track if we're deep in a rain drop and if we should be ignoring intersections with the drop because of it, to prevent the ray from bouncing around inside the drop infinitely. 
+    //This is a bit of a hack, but it should work for now. We can get more complex with this later if we want, like actually tracking which drops we're in and such, but for now this should be sufficient to prevent the infinite bounce issue.
+    int debug;
+};
+
+Ray CreateRay()
+{
+    Ray r;
+    r.origin = float3(0, 0, 0);
+    r.direction = float3(0, 0, -1);
+    r.strength = 1.0;
+    r.currentMedium = 1.0; // Start in air
+    r.depth = 0;
+    r.overwrite = 1;
+    r.raindropDepth = 0;
+    r.debug = 0;
+    return r;
+}
+Ray CreateRay(float3 origin, float3 direction, float strength, float currentMedium, int depth, bool overwrite)
+{
+    Ray r;
+    r.origin = origin;
+    r.direction = direction;
+    r.strength = strength;
+    r.currentMedium = currentMedium;
+    r.depth = depth;
+    r.overwrite = overwrite;
+    r.raindropDepth = 0;
+    r.debug = 0;
+    return r;
+}
+Ray CreateRay(float3 origin, float3 direction, float strength, float currentMedium, int depth, bool overwrite, int raindropDepth)
+{
+    Ray r;
+    r.origin = origin;
+    r.direction = direction;
+    r.strength = strength;
+    r.currentMedium = currentMedium;
+    r.depth = depth;
+    r.overwrite = overwrite;
+    r.raindropDepth = raindropDepth;
+    r.debug = 0;
+    return r;
+}
+Ray CreateRay(float3 origin, float3 direction, float strength, float currentMedium, int depth, bool overwrite, int raindropDepth, int debug)
+{
+    Ray r;
+    r.origin = origin;
+    r.direction = direction;
+    r.strength = strength;
+    r.currentMedium = currentMedium;
+    r.depth = depth;
+    r.overwrite = overwrite;
+    r.raindropDepth = raindropDepth;
+    r.debug = debug;
+    return r;
+}
+
+
+
+[numthreads(8,8,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width || id.y >= Height)
+        return;
+    
+    float4 sceneColor = SourceScreen[id.xy];
+    float mask = WindowMask[id.xy].r; 
+    
+    if (mask < 0.5)
+    {
+        Result[id.xy] = float4(pow(sceneColor.rgb, 1.0 / 2.2), 1); // Keep original color
+        return;
+    }
+    
+
+    //Check to see if the ray would intersect with an object in the scene. If yes, we're doing some simple ray tracing stuff.
+    //For now, we'll just check if the path to the light is blocked by an object.
+    
+    //float2 uv = (clamp(id.xy, int2(0, 0), int2(Width - 1, Height - 1)) + 0.5) / float2(Width, Height); // Center of the pixel in UV space)
+    //float2 ndc = uv * 2.0 - 1.0; // Convert to Normalized Device Coordinates (-1 to 1)
+    //ndc.y *= 1.0; // Don't need to flip the y, but might have to later, who knows.
+    
+    //float halfHeight = tan(FOVRadians * 0.5);
+    //float halfWidth = AspectRatio * halfHeight;
+    
+    //float3 rayView = normalize(float3(ndc.x * halfWidth, ndc.y * halfHeight, -1.0));
+    
+    float3 rayDir;
+    
+    CalculateRayDirFromPixelCoords(rayDir, id.xy);
+
+    float condensationDensity = 0.0;
+    
+    float4 debugColor = float4(0, 0, 0, 0);
+    
+    //Ray rays[MaxRays]; // We can spawn multiple rays for reflections and refractions, but for now we'll just be modifying the original ray for simplicity.
+    //I need to calculate the max rays we can have at a given time. I don't trust 2 am math.
+    float3 rayOrigins[MaxRays];
+    float3 rayDirections[MaxRays];
+    float rayStrengths[MaxRays];
+    float rayCurrentMediums[MaxRays];
+    int rayDepths[MaxRays];
+    bool rayOverwrites[MaxRays]; //True = overwritable, false = not overwritable.
+    int rayRaindropDepths[MaxRays];
+    bool rayDebugs[MaxRays];
+    
+    //r.origin = origin;
+    //r.direction = direction;
+    //r.strength = strength;
+    //r.currentMedium = currentMedium;
+    //r.depth = depth;
+    //r.overwrite = overwrite;
+    //r.raindropDepth = raindropDepth;
+    //r.debug = debug;
+    //return r;
+    
+    
+    for (int i = 0; i < MaxRays; i++)
+    {
+        rayOrigins[i] = float3(0, 0, 0);
+        rayDirections[i] = float3(0, 0, -1);
+        rayStrengths[i] = 1.0;
+        rayCurrentMediums[i] = 1.0;
+        rayDepths[i] = 0;
+        rayOverwrites[i] = true;
+        rayRaindropDepths[i] = 0;
+        rayDebugs[i] = false;
+    }
+    int startingRays = 0;
+    //Initialize with the blur, so that we start with a number of rays that we condense into one. they can all have a weaker strength
+    if (BlurRadius >= 1)
+    {
+        int initIndex = 0;
+        //float initialStrength = 1.0;
+        for (int x = -BlurRadius; x <= BlurRadius; x++)
+        {
+            for (int y = -BlurRadius; y <= BlurRadius; y++)
+            {
+                int distance = abs(x) + abs(y);
+                if (distance > BlurRadius) // Simple diamond shape for the blur, to reduce the number of rays we spawn, and because it looks better than a square blur. We can get fancier with this later if we want, but for now this is good enough.
+                {
+                    continue;
+                }
+                startingRays++;
+                CalculateRayDirFromPixelCoords(rayDir, clamp(id.xy + int2(x, y), int2(0, 0), int2(Width - 1, Height - 1))); // Recalculate the ray direction for each ray spawned by the blur, based on its pixel coordinates.
+                //Ray blurRay = CreateRay(CameraPosition, rayDir, initialStrength, 1.0, 0, 0); // Create a new ray for each pixel in the blur radius, with the calculated direction and initial strength.
+                //rays[initIndex] = blurRay; // Add the new ray to the ray array at the current index.]
+                rayOrigins[initIndex] = CameraPosition;
+                rayDirections[initIndex] = rayDir;
+                rayOverwrites[initIndex] = false;
+                initIndex++; // Move to the next index for the next ray
+                
+            }
+        }
+    }
+    else
+    {
+        //Ray initRay = CreateRay(CameraPosition, rayDir, 1.0, 1.0, 0, 0); // Initial ray from the camera through the pixel
+        //rays[0] = initRay;
+        rayOrigins[0] = CameraPosition;
+        rayDirections[0] = rayDir;
+        rayOverwrites[0] = false;
+    }
+    
+    //Raycasting time. We need to cast a ray at all possible objects and find the closest hit. Seeing as they're all in seperate arrays, we'll pretend they're all in one and just share one index
+    
+    bool end = false;
+    int maxIterations = 500; //Just to protect against infinite loops
+    float3 endColor = float3(0.0, 0.0, 0.0);
+    int depthReached = 0;
+    while (!end && maxIterations > 0)
+    {
+        if (debugColor.g > 0.5)
+        {
+            //Ray peek = rays[0];
+            int peekIndex = -1;
+            for (int d = 0; d < MaxRays; d++)
+            {
+                if (rayRaindropDepths[d] == 99)
+                {
+                    peekIndex = d;
+                    break;
+                }
+            }
+            
+            if (peekIndex == -1)
+            {
+                Result[id.xy] = float4(1, 1, 0, 1); // yellow = rays[0] got overwritten when it shouldn't have been
+                return;
+            }
+
+        }
+        
+        
+        maxIterations--;
+        
+        //Ray currentRay;
+        int currentRayIndex = -1;
+        //Grab whatever ray is earliest in the array that is not overwritable.
+        for (int i = 0; i < MaxRays; i++)
+        {
+            if (!rayOverwrites[i])
+            {
+                //currentRay = rays[i];
+                currentRayIndex = i;
+                rayOverwrites[i] = true; // Mark this ray as overwritable
+                //rays[i].overwrite = 1; // Mark it as overwritable so we don't accidentally use it again, and so we can overwrite it with the new ray if we need to.
+                //foundRay = true;
+                if (rayDepths[i] > depthReached)
+                {
+                    depthReached = rayDepths[i]; // Just for testing to see how deep the rays are getting, and to make sure the depth is working correctly.
+                }
+                break;
+            }
+        }
+        if (currentRayIndex == -1)
+        {
+            end = true; // No more rays to process, so we can end the loop.
+            break;
+        }
+        
+        
+        //Handle the ray
+        int closestObjectIndex = -1;
+        float closestT = 1e20; // Start with a very large number for the closest intersection distance, so any real intersection will be closer.
+        int index = 0;
+        
+        int numWindows = WindowCount;
+        int numObjects = ObjectCount;
+        int numLights = 1; // For now, we'll just have one light, but we can easily expand this to multiple lights by adding another loop and some arrays for light properties.
+        
+        for (int j = 0; j < numObjects; j++)
+        {
+            float closestIntersect;
+            if (RayIntersectsSphere(rayOrigins[currentRayIndex], rayDirections[currentRayIndex], ObjectPositions[j], ObjectRadii[j], closestIntersect))
+            {
+                if (closestIntersect < closestT)
+                {
+                    closestT = closestIntersect;
+                    closestObjectIndex = j;
+                }
+            }
+            index++;
+        }
+        
+        for (int k = 0; k < numWindows; k++)
+        {
+            float tEnter, tExit;
+            int error;
+            if (RayIntersectsCube(rayOrigins[currentRayIndex], rayDirections[currentRayIndex], WindowMins[k], WindowMaxs[k], tEnter, tExit, error))
+            {
+                float tHit = tEnter >= 0 ? tEnter : tExit; // We want to use the t value that is in front of the ray, so if tEnter is negative, we use tExit instead, which should be positive if the ray is intersecting the cube.
+                if (tHit < closestT)
+                {
+                    closestT = tHit;
+                    closestObjectIndex = numObjects + k; // We can use the index to determine if we hit an object or a window, since we know how many of each there are. 
+                    //If the index is greater than or equal to numObjects, it's a window, and we can subtract numObjects from the index to get the window index.
+                }
+            }
+        }
+        
+        for (int l = 0; l < numLights; l++)
+        {
+            //For now, we'll just check if the ray hits the light source, which is a sphere. In the future, we can expand this to different light shapes and such.
+            float closestIntersect;
+            if (RayIntersectsSphere(rayOrigins[currentRayIndex], rayDirections[currentRayIndex], LightPosition, LightRadius, closestIntersect))
+            {
+                if (closestIntersect < closestT)
+                {
+                    closestT = closestIntersect;
+                    closestObjectIndex = numObjects + numWindows + l; // Again, we can use the index to determine if we hit an object, window, or light.
+                }
+            }
+        }
+        
+        
+        //Rain
+        for (int m = 0; m < NumRainDrops; m++)
+        {
+            //Will need to change this when I add more test spheres, but for now we just have one, which is the rain sphere for testing refractions and such on the window.
+            float closestIntersect;
+            if (RayIntersectsSphere(rayOrigins[currentRayIndex], rayDirections[currentRayIndex], float3(WaterDrops[m].xyz), WaterDrops[m].a, closestIntersect))
+            {
+                if (closestIntersect < closestT)
+                {
+                    closestT = closestIntersect;
+                    closestObjectIndex = numObjects + numWindows + numLights + m; // Again, we can use the index to determine what we hit.
+                }
+            }
+        }
+        
+        //No hit
+        if (closestObjectIndex == -1)
+        {
+            //if (currentRay.depth == 0) // If this is the initial ray and it doesn't hit anything, we can just use the original scene color for this pixel, which we sampled at the beginning of the function.
+            //{
+                //Result[id.xy] = float4(1.0, 0.0, 0.0, 1.0); // If the ray doesn't hit anything, we can just use the original scene color for this pixel, which we sampled at the beginning of the function.]
+                //return;
+            //}
+            //Ray flew into the nothingness. Here we can do skybox stuff, but for now we'll just add the ambient light and sky color, which is a dark blue
+            
+            float3 color = float3(0.0, 0.05, 0.1); // Dark blue for the sky, just to have something there.
+            color *= rayStrengths[currentRayIndex];
+            endColor += color;
+        }
+        
+        int startingIndex = 0; //Add to this to jump to the next section easily
+        
+        Ray currentRay = CreateRay(rayOrigins[currentRayIndex], rayDirections[currentRayIndex], rayStrengths[currentRayIndex], rayCurrentMediums[currentRayIndex], rayDepths[currentRayIndex], rayOverwrites[currentRayIndex], rayRaindropDepths[currentRayIndex], rayDebugs[currentRayIndex]);
+        
+        //Hit an object(sphere)
+        if (closestObjectIndex >= startingIndex && closestObjectIndex < startingIndex + numObjects)
+        {
+            float3 objPos = ObjectPositions[closestObjectIndex - startingIndex];
+            float3 objColor = ObjectColors[closestObjectIndex - startingIndex];
+            //We'll just do the default diffuse and specular lighting for now, just as a proof of concept. We're also going to skip blur for now because we can do it later with refracting the rays.
+            int objectIndex = closestObjectIndex - startingIndex;
+            
+            float3 intersectionPoint = currentRay.origin + currentRay.direction * closestT; // Intersection point on the surface of the sphere
+                    
+            float3 normal = normalize(intersectionPoint - objPos); // Normal at the intersection point
+            float3 lightDir = normalize(LightPosition - intersectionPoint); // Direction from the intersection point to the light source
+                    
+            float NdotL = saturate(dot(normal, lightDir)); // Lambertian reflectance
+            float lightLevel = AmbientIntensity + NdotL; // Total light level at the intersection point
+                    
+            float3 diffuse = lightLevel * LightColor * objColor; // Diffuse lighting contribution
+                    
+            float3 reflectDir = reflect(-lightDir, normal); // Reflection direction for specular highlights
+            float spec = pow(saturate(dot(reflectDir, -rayDir)), 32);
+            float3 specular = spec * 0.4 * LightColor; // Specular lighting contribution
+                    
+            float3 finalColor = diffuse + specular; // Combine diffuse and specular contributions
+            endColor += finalColor * currentRay.strength; // Add the color contribution of this hit to the end color, modulated by the strength of the ray, which can be reduced by things like clouds and water.
+            
+            //End of ray life for now.
+        }
+        
+        
+        //Hit a window.
+        startingIndex += numObjects;
+        if (closestObjectIndex >= startingIndex && closestObjectIndex < startingIndex + numWindows)
+        {
+            int windowIndex = closestObjectIndex - startingIndex;
+            //Hit a window. For now, we'll just add the color of the light to the end color, modulated by the strength of the ray and some factor for how much the condensation on the window affects the light. In the future, we can add actual cloud textures and such to make it look nicer, but for now, this will at least show that it's working.
+            float condensationCap = 0.4; // Max density of the cloud, for artistic purposes, because it looks better if you can still see a little bit of the scene through the cloud.
+            float condensationWeight = 0.3; // How much the condensation density affects the final color, also for artistic purposes, because it looks better if the cloud doesn't completely wash out the scene, and also because it allows us to still see the light through the cloud a bit.
+            
+            //Now we sample the condensation layer, for now we'll just set the texture to the density of the cloud at the pixel
+            float tHit = closestT; //Precalculated, but I also want to know if we're entering or exiting, so we'll do the calcs again here.
+            bool entering = false;
+            float tEnter, tExit;
+            
+            RayIntersectsCube(currentRay.origin, currentRay.direction, WindowMins[windowIndex], WindowMaxs[windowIndex], tEnter, tExit, entering); // We can reuse tHit for both the enter and exit t values, because we only need one of them based on whether we're entering or exiting the window.
+            
+            entering = tEnter >= 0 ? true : false; // If tEnter is positive, we're entering the window, otherwise we're exiting. This is important for the refraction calculations and for determining how the condensation affects the ray.
+            
+            //We also need to be going the right way to look at the condensation.
+            
+            bool facingWindow = dot(currentRay.direction, WindowNormals[windowIndex]) < 0; // Check if the ray is facing the window, which is important for determining if we can see the condensation or not, because if we're looking at the back of the window, we shouldn't see the condensation on the front.
+            
+            //TODO: Store the "front" normal so that we can compare with that, because technically this check will end up incorrect when the ray bounces from the other side of the window.
+            if ((entering && facingWindow) || (!entering && !facingWindow)) //Entering the window is slightly different because we need to check the condensation layer. we don't need to while exiting.
+            {
+                float3 entryPoint = currentRay.origin + currentRay.direction * tHit;
+                //This WILL NOT WORK if we change the angle of the window to be facing the x or y axis. We'll need to figure out the useless dimention and then use that to get the UVs. For now, we'll just assume the window is facing the z axis.
+                float u = (entryPoint.x - WindowMins[windowIndex].x) / (WindowMaxs[windowIndex].x - WindowMins[windowIndex].x);
+                float v = (entryPoint.y - WindowMins[windowIndex].y) / (WindowMaxs[windowIndex].y - WindowMins[windowIndex].y);
+            
+                int x = clamp(int(u * CondensationLayerResolution.x), 0, CondensationLayerResolution.x - 1);
+                int y = clamp(int(v * CondensationLayerResolution.y), 0, CondensationLayerResolution.y - 1);
+            
+                float density = CondensationLayers.Load(int4(x, y, windowIndex, 0)).r;
+                float reflectStrength = density * condensationWeight; // The strength of the reflected ray is based on the density of the cloud, so that it reflects more when the cloud is thicker.
+                reflectStrength = min(reflectStrength, condensationCap); // Cap the reflect strength based on the max density of the cloud and the weight factor, so that it doesn't get too strong and wash out the scene.
+                float diffusePercent = 0.1;
+                
+                //Lets try a bit of ray tracing with this. We'll split the ray depending on the density, reflecting it one way and letting it continue the other way.
+            
+                if (currentRay.depth >= MaxBounces)
+                {
+                    endColor += AmbientIntensity * LightColor * currentRay.strength * (1 - reflectStrength); // If we've reached the max bounces, we can just add the light color modulated by the strength of the ray and how much the cloud affects it, and then end the ray.
+                    continue;
+                }
+                
+                //Add some color from the diffuse lighting, possible I should just do this based on ambient but we'll see.
+                float3 diffuseLightLevel = CalculateDiffuseLightLevel(entryPoint, float3(0.0, 0.0, 1.0)); // This only works for windows facing the z axis, but for now we'll just assume that. We can use the normal of the window for this later when we add angled windows and such.
+                
+                endColor += (diffuseLightLevel * LightRadiance) * diffusePercent * reflectStrength * currentRay.strength; // Add some of the light color modulated by the strength of the ray and how much the cloud affects it, to simulate the light diffusing through the cloud.
+                
+                float3 windowNormal = facingWindow ? WindowNormals[windowIndex] : -WindowNormals[windowIndex]; // Normal of the window surface, which we'll use for the reflection calculations. This is also assuming the window is facing the z axis, so we can just use the normal from the array, but for angled windows we'll need to calculate this based on the window orientation and such.
+                float3 windowReflectDir = currentRay.direction - (2 * dot(currentRay.direction, windowNormal) * windowNormal); // Reflect the ray for reflections
+                
+                //Add some noise to the reflection ray, based on the density of the cloud.
+                float2 noise = Random2(float2(x, y)) * 2.0 - 1.0; // Get some random noise based on the pixel coordinates, so that the noise is consistent across frames and doesn't flicker. We can also add a time component to this to make it animate if we want.
+                float3 roughOffset = float3(noise.x, noise.y, 0.0) * (density / 2); // The roughness of the reflection is based on the density of the cloud, so that it gets rougher when the cloud is thicker, and less rough when it's thinner. This is just a simple way to add some variation to the reflections, but we can get more complex with it later if we want.)
+                windowReflectDir = normalize(windowReflectDir + roughOffset); // Add the noise to the reflection direction and normalize it, to get the final reflection direction for the ray.
+                
+                //Reflected Ray that bounces off the window, which we can use to simulate the light reflecting off the condensation on the window. The strength of this ray is based on the density of the cloud, so that it reflects more when the cloud is thicker, and less when it's thinner.
+                Ray reflectedRay = CreateRay(entryPoint + windowReflectDir * 0.0001, windowReflectDir, reflectStrength * (1 - diffusePercent), currentRay.currentMedium, currentRay.depth + 1, 0, currentRay.raindropDepth);
+
+                // Continued ray that goes through the window, with its strength reduced by how much the cloud reflects, so that it gets weaker when the cloud is thicker. }
+                Ray continuedRay = CreateRay(entryPoint + currentRay.direction * 0.0001, currentRay.direction, currentRay.strength * (1 - reflectStrength), currentRay.currentMedium, currentRay.depth + 1, 0, currentRay.raindropDepth);
+            
+                //Finally, we overrite any rays that can be overwritten with the new rays we just spawned, starting with the reflected ray because it has a stronger effect on the final color, and then the continued ray.
+                for (int i = 0; i < MaxRays; i++)
+                {
+                    if (rayOverwrites[i])
+                    {
+                        //rays[i] = reflectedRay;
+                        rayOrigins[i] = reflectedRay.origin;
+                        rayDirections[i] = reflectedRay.direction;
+                        rayStrengths[i] = reflectedRay.strength;
+                        rayCurrentMediums[i] = reflectedRay.currentMedium;
+                        rayDepths[i] = reflectedRay.depth;
+                        rayOverwrites[i] = reflectedRay.overwrite;
+                        rayRaindropDepths[i] = reflectedRay.raindropDepth;
+                        rayDebugs[i] = reflectedRay.debug;
+                        break;
+                    }
+                }
+                //TODO: preserve the index
+                for (int j = 0; j < MaxRays; j++)
+                {
+                    if (rayOverwrites[j])
+                    {
+                        //rays[j] = continuedRay;
+                        rayOrigins[j] = continuedRay.origin;
+                        rayDirections[j] = continuedRay.direction;
+                        rayStrengths[j] = continuedRay.strength;
+                        rayCurrentMediums[j] = continuedRay.currentMedium;
+                        rayDepths[j] = continuedRay.depth;
+                        rayOverwrites[j] = continuedRay.overwrite;
+                        rayRaindropDepths[j] = continuedRay.raindropDepth;
+                        rayDebugs[j] = continuedRay.debug;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                //We just need to spawn a ray that keeps going from the other side of the window.
+                Ray continuedRay = CreateRay(currentRay.origin + currentRay.direction * (tHit + 0.0001), currentRay.direction, currentRay.strength, currentRay.currentMedium, currentRay.depth + 1, 0, currentRay.raindropDepth);
+                for (int k = 0; k < MaxRays; k++)
+                {
+                    if (rayOverwrites[k])
+                    {
+                        //rays[j] = continuedRay;
+                        rayOrigins[k] = continuedRay.origin;
+                        rayDirections[k] = continuedRay.direction;
+                        rayStrengths[k] = continuedRay.strength;
+                        rayCurrentMediums[k] = continuedRay.currentMedium;
+                        rayDepths[k] = continuedRay.depth;
+                        rayOverwrites[k] = continuedRay.overwrite;
+                        rayRaindropDepths[k] = continuedRay.raindropDepth;
+                        rayDebugs[k] = continuedRay.debug;
+                        break;
+                    }
+                }
+            }
+        }
+        
+        //Hit a light source.
+        startingIndex += numWindows;
+        if (closestObjectIndex >= startingIndex && closestObjectIndex < startingIndex + numLights)
+        {
+            //Hit the light source. We can just add the light color to the end color, modulated by the strength of the ray, and then end the ray.
+            endColor += LightColor * LightRadiance * currentRay.strength; // Add the light color modulated by the strength of the ray, which can be reduced by things like clouds and water.
+        }
+    
+        //Hit a water drop.
+        startingIndex += numLights;
+        if (closestObjectIndex >= startingIndex && closestObjectIndex < startingIndex + NumRainDrops)
+        {
+            float3 waterDropPos = WaterDrops[closestObjectIndex - startingIndex].xyz;
+            float waterDropRadius = WaterDrops[closestObjectIndex - startingIndex].a;
+            
+            float fresnelAmount = 0.2;
+            //Rain splits the ray in 2. One reflected and one refracted.
+            
+            int dropIndex = closestObjectIndex - startingIndex;
+
+            bool inWater = currentRay.raindropDepth != 0;
+            
+            float3 hitLocation = currentRay.origin + currentRay.direction * closestT; // The point where the ray hits the sphere, which we'll use to calculate the surface normal and the reflection and refraction directions.
+            
+            float3 surfaceNormal = normalize(hitLocation - waterDropPos); //We'll need to flip this depending on if we're in the water
+
+            bool inserted = false;
+            
+            //If we're in water, and we're entering water, we can actually just ignore this intersection. This would be the ray going through 2 drops overlapping, which wouldn't actually change the look.
+            if (inWater && dot(currentRay.direction, surfaceNormal) < 0)
+            {
+                Ray continuedRay = CreateRay(hitLocation + currentRay.direction * 0.0001, currentRay.direction, currentRay.strength, currentRay.currentMedium, currentRay.depth, 0, currentRay.raindropDepth + 1);
+                //This is the only situation I can think of where we won't increase the ray depth, because in all honesty both drops should merge into one anyway.
+                for (int k = 0; k < MaxRays; k++)
+                {
+                    if (rayOverwrites[k])
+                    {
+                        //rays[j] = continuedRay;
+                        rayOrigins[k] = continuedRay.origin;
+                        rayDirections[k] = continuedRay.direction;
+                        rayStrengths[k] = continuedRay.strength;
+                        rayCurrentMediums[k] = continuedRay.currentMedium;
+                        rayDepths[k] = continuedRay.depth;
+                        rayOverwrites[k] = continuedRay.overwrite;
+                        rayRaindropDepths[k] = continuedRay.raindropDepth;
+                        rayDebugs[k] = continuedRay.debug;
+                        inserted = true;
+                        break;
+                    }
+                }
+                if (inserted == false)
+                {
+                    Result[id.xy] = float4(1.0, 0.0, 1.0, 1.0); // Magenta for this specific case, just to make sure it's working correctly.
+                    return;
+                }
+                continue;
+            }
+            
+            
+            
+            //If our droplet depth is greater than 1, nd we're exiting a water drop, we can also ignore the intersection, because this would be the ray exiting one drop and 
+            //immediately entering another overlapping drop, which again wouldn't actually change the look because the drops would merge.
+            if (inWater && dot(currentRay.direction, surfaceNormal) > 0 && currentRay.raindropDepth > 1)
+            {
+                Ray continuedRay = CreateRay(hitLocation + currentRay.direction * 0.0001, currentRay.direction, currentRay.strength, currentRay.currentMedium, currentRay.depth, 0, currentRay.raindropDepth - 1);
+                for (int h = 0; h < MaxRays; h++)
+                {
+                    if (rayOverwrites[h])
+                    {
+                        //rays[j] = continuedRay;
+                        rayOrigins[h] = continuedRay.origin;
+                        rayDirections[h] = continuedRay.direction;
+                        rayStrengths[h] = continuedRay.strength;
+                        rayCurrentMediums[h] = continuedRay.currentMedium;
+                        rayDepths[h] = continuedRay.depth;
+                        rayOverwrites[h] = continuedRay.overwrite;
+                        rayRaindropDepths[h] = continuedRay.raindropDepth;
+                        rayDebugs[h] = continuedRay.debug;
+                        
+
+                        //debugging
+                        rayRaindropDepths[h] = 99; // This is just a marker to indicate that the ray went through this specific case, so we can check for it in the debug output and make sure it's working correctly.
+                        rayDebugs[h] = true;
+                        debugColor = float4(0.0, 1.0, 1.0, 1.0); // Magenta for this specific case, just to make sure it's working correctly.
+                        
+                        
+                        inserted = true;
+                        break;
+                    }
+                }
+                if (inserted == false)
+                {
+                    Result[id.xy] = float4(1.0, 0.0, 1.0, 1.0); // Magenta for this specific case, just to make sure it's working correctly.
+                    return;
+                }
+                continue;
+            }
+            
+            if (currentRay.depth >= MaxBounces)
+            {
+                //Result[id.xy] = float4(1.0, 0.0, 0.0, 1.0); // Red for testing to make sure we're actually hitting the raindrop and not just skipping it because of the max bounces.
+                //return;
+                endColor += AmbientIntensity * LightColor * currentRay.strength; // If we've reached the max bounces, we can just add the light color modulated by the strength of the ray, and then end the ray.
+                continue;
+                
+            }
+
+           
+            
+            if (inWater)
+            {
+                surfaceNormal = -surfaceNormal; // Flip the normal if we're in the water, because we want it to point outwards from the surface for the refraction calculations.
+            }
+            // Reflect direction
+            float3 waterReflectDir = currentRay.direction - (2 * dot(currentRay.direction, surfaceNormal) * surfaceNormal);
+            
+            float newMedium = inWater ? 1.0 : 1.33; // The new medium the ray is entering, which will affect the refraction calculations.
+            float3 direction = currentRay.direction;
+            CalculateRefractedRayDirection(direction, surfaceNormal, currentRay.currentMedium, newMedium); // Calculate the refracted ray direction based on the current medium and the new medium.
+            
+            
+            Ray reflectedRay = CreateRay(hitLocation + waterReflectDir * 0.0001, waterReflectDir, currentRay.strength * fresnelAmount, currentRay.currentMedium, currentRay.depth + 1, 0, currentRay.raindropDepth);
+            Ray refractedRay = CreateRay(hitLocation + direction * 0.0001, direction, currentRay.strength * (1 - fresnelAmount), newMedium, currentRay.depth + 1, 0, currentRay.raindropDepth);
+
+            if (refractedRay.currentMedium == 1.0) 
+            {
+                refractedRay.raindropDepth = 0; // Reset the raindrop depth when exiting the water, because the ray is no longer in the drop, so it shouldn't be affected by the drop's interior anymore.
+            }
+            else
+            {
+                refractedRay.raindropDepth = 1; // Increase the raindrop depth when entering the water, to keep track of how many drops we're in, which can be used to prevent the ray from bouncing around infinitely between overlapping drops.
+            }
+            
+            
+            
+            //Add the reflected and refracted rays to the ray array, starting with the reflected ray because it has a stronger effect on the final color, and then the refracted ray.
+            for (int i = 0; i < MaxRays; i++)
+            {
+                if (rayOverwrites[i])
+                {
+                        //rays[i] = reflectedRay;
+                    rayOrigins[i] = reflectedRay.origin;
+                    rayDirections[i] = reflectedRay.direction;
+                    rayStrengths[i] = reflectedRay.strength;
+                    rayCurrentMediums[i] = reflectedRay.currentMedium;
+                    rayDepths[i] = reflectedRay.depth;
+                    rayOverwrites[i] = reflectedRay.overwrite;
+                    rayRaindropDepths[i] = reflectedRay.raindropDepth;
+                    rayDebugs[i] = reflectedRay.debug;
+                    break;
+                }
+            }
+                //TODO: preserve the index
+            for (int j = 0; j < MaxRays; j++)
+            {
+                if (rayOverwrites[j])
+                {
+                        //rays[j] = continuedRay;
+                    rayOrigins[j] = refractedRay.origin;
+                    rayDirections[j] = refractedRay.direction;
+                    rayStrengths[j] = refractedRay.strength;
+                    rayCurrentMediums[j] = refractedRay.currentMedium;
+                    rayDepths[j] = refractedRay.depth;
+                    rayOverwrites[j] = refractedRay.overwrite;
+                    rayRaindropDepths[j] = refractedRay.raindropDepth;
+                    rayDebugs[j] = refractedRay.debug;
+                    break;
+                }
+            }
+            //if (inserted == false)
+            //{
+                //Result[id.xy] = float4(1.0, 0.0, 1.0, 1.0); // Magenta for this specific case, just to make sure it's working correctly.
+                //return;
+            //}
+        }
+        //if (maxIterations <= 0)
+        //{
+            //Result[id.xy] = float4(1.0, 0.0, 1.0, 1.0); // Magenta for this specific case, just to make sure it's working correctly.
+            //return;
+        //}
+    }
+    
+    if (BlurRadius >= 1)
+    {
+        endColor /= startingRays; // Average the color based on the number of rays we spawned for the blur, so that it doesn't get too bright.
+        //Gamma correction
+        //endColor = pow(endColor, 1.0 / 2.2); // Apply gamma correction to the final color, so that it looks correct on the screen.
+    }
+    
+    if (debugColor.r > 0 || debugColor.g > 0 || debugColor.b > 0 || debugColor.a > 0)
+        Result[id.xy] = debugColor; // If the debug color was set, we can output that instead of the final color, for testing purposes.
+    else
+        Result[id.xy] = float4(endColor, 1.0); // Set the final color of the pixel in the result texture, with an alpha of 1.
+    //Result[id.xy] = float4(depthReached / float(MaxBounces), 0.0, 0.0, 1.0); // For testing the depth of the rays, we can output the depth reached as a red value, normalized by the max bounces, so that we can see how deep the rays are getting and make sure the depth is working correctly.)
+    return; // Lets try the new stuff out.
+}
